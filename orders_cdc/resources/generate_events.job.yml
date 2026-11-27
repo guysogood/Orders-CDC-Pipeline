@@ -1,0 +1,60 @@
+# Simulated CDC feed: writes change-event files into the landing Volume.
+# First run (no state yet) writes --initial-days of history; every later run adds `days` more batches.
+# To start over, delete everything under ${var.landing_path} (files, _state and _ground_truth).
+
+resources:
+  jobs:
+    generate_events:
+      name: generate_events
+      description: Simulated e-commerce CDC feed (Debezium-style JSON) with injected duplicates, late arrivals, schema drift and malformed records.
+
+      # On demand only (Free Edition compute quota). Phase 6 wires this into the main job.
+      parameters:
+        - name: seed
+          default: "42"
+        - name: rate
+          default: "300"
+        - name: initial_days
+          default: "60"
+        - name: days
+          default: "1"
+        - name: duplicate_pct
+          default: "2"
+        - name: late_pct
+          default: "3"
+        - name: malformed_pct
+          default: "0.5"
+        - name: inject_drift
+          default: "false"
+
+      tasks:
+        - task_key: generate
+          spark_python_task:
+            python_file: ../src/generator/generate.py
+            parameters:
+              - --output
+              - ${var.landing_path}
+              - --seed
+              - "{{job.parameters.seed}}"
+              - --rate
+              - "{{job.parameters.rate}}"
+              - --initial-days
+              - "{{job.parameters.initial_days}}"
+              - --days
+              - "{{job.parameters.days}}"
+              - --duplicate-pct
+              - "{{job.parameters.duplicate_pct}}"
+              - --late-pct
+              - "{{job.parameters.late_pct}}"
+              - --malformed-pct
+              - "{{job.parameters.malformed_pct}}"
+              - --inject-drift
+              - "{{job.parameters.inject_drift}}"
+          environment_key: generator
+
+      environments:
+        - environment_key: generator
+          spec:
+            environment_version: "5"
+            dependencies:
+              - faker==40.63.0
