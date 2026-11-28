@@ -1,0 +1,11 @@
+# Pipeline-health dashboard (AI/BI). Dataset queries use schema-qualified names without a catalog;
+# dataset_catalog points them at orders_dev or orders_prod per target.
+
+resources:
+  dashboards:
+    pipeline_health:
+      display_name: Orders CDC - pipeline health
+      file_path: ../src/dashboards/pipeline_health.lvdash.json
+      warehouse_id: ${var.warehouse_id}
+      dataset_catalog: ${var.catalog}
+      dataset_schema: ${var.ops_schema}

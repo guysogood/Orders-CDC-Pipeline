@@ -1,0 +1,896 @@
+{
+  "datasets": [
+    {
+      "name": "ds_kpis",
+      "displayName": "Kpis",
+      "queryLines": [
+        "SELECT\n",
+        "  round((unix_timestamp(current_timestamp()) - unix_timestamp((SELECT max(_ingest_ts) FROM silver.silver_orders))) / 3600.0, 1)\n",
+        "    AS hours_since_last_data,\n",
+        "  (SELECT count_if(NOT passed) FROM ops.dq_results\n",
+        "    WHERE checked_at = (SELECT max(checked_at) FROM ops.dq_results)) AS dq_checks_failed_last_run,\n",
+        "  (SELECT measured FROM ops.dq_results WHERE check_id = 'T11'\n",
+        "    ORDER BY checked_at DESC LIMIT 1) AS quarantine_rate_latest_day,\n",
+        "  (SELECT count(*) FROM (\n",
+        "     SELECT origin.update_id, max_by(details:update_progress.state::string, timestamp) AS final_state\n",
+        "     FROM ops.pipeline_event_log\n",
+        "     WHERE event_type = 'update_progress' AND timestamp >= current_timestamp() - INTERVAL 7 DAYS\n",
+        "     GROUP BY 1) WHERE final_state = 'FAILED') AS failed_updates_7d\n"
+      ]
+    },
+    {
+      "name": "ds_quarantine_daily",
+      "displayName": "Quarantine Daily",
+      "queryLines": [
+        "WITH ingested AS (\n",
+        "  SELECT arrival_date, count(*) AS ingested_rows FROM (\n",
+        "    SELECT arrival_date FROM bronze.bronze_orders UNION ALL\n",
+        "    SELECT arrival_date FROM bronze.bronze_order_items UNION ALL\n",
+        "    SELECT arrival_date FROM bronze.bronze_payments UNION ALL\n",
+        "    SELECT arrival_date FROM bronze.bronze_customers UNION ALL\n",
+        "    SELECT arrival_date FROM bronze.bronze_products UNION ALL\n",
+        "    SELECT arrival_date FROM bronze.bronze_categories)\n",
+        "  GROUP BY 1),\n",
+        "quarantined AS (\n",
+        "  SELECT to_date(regexp_extract(_source_file, 'arrival_date=([0-9-]+)', 1)) AS arrival_date, count(*) AS quarantined_rows\n",
+        "  FROM silver.silver_quarantine GROUP BY 1)\n",
+        "SELECT i.arrival_date, i.ingested_rows, coalesce(q.quarantined_rows, 0) AS quarantined_rows,\n",
+        "       coalesce(q.quarantined_rows, 0) / i.ingested_rows AS quarantine_rate, 0.05 AS alert_threshold\n",
+        "FROM ingested i LEFT JOIN quarantined q USING (arrival_date)\n",
+        "ORDER BY i.arrival_date\n"
+      ]
+    },
+    {
+      "name": "ds_quarantine_reasons",
+      "displayName": "Quarantine Reasons",
+      "queryLines": [
+        "SELECT to_date(regexp_extract(_source_file, 'arrival_date=([0-9-]+)', 1)) AS arrival_date,\n",
+        "       concat(source_table, ': ', reason) AS table_reason, count(*) AS quarantined_rows\n",
+        "FROM silver.silver_quarantine\n",
+        "GROUP BY ALL\n",
+        "ORDER BY arrival_date\n"
+      ]
+    },
+    {
+      "name": "ds_flow_rows",
+      "displayName": "Flow Rows",
+      "queryLines": [
+        "WITH progress AS (\n",
+        "  SELECT origin.update_id, timestamp, origin.flow_name,\n",
+        "         CAST(details:flow_progress.metrics.num_output_rows AS BIGINT) AS output_rows\n",
+        "  FROM ops.pipeline_event_log\n",
+        "  WHERE event_type = 'flow_progress' AND details:flow_progress.metrics.num_output_rows IS NOT NULL),\n",
+        "updates AS (SELECT update_id, min(timestamp) AS update_start FROM progress GROUP BY 1)\n",
+        "SELECT u.update_start,\n",
+        "       CASE WHEN p.flow_name LIKE '%quarantine%' THEN 'quarantine'\n",
+        "            ELSE split(p.flow_name, '\\\\.')[1] END AS layer,\n",
+        "       sum(p.output_rows) AS output_rows\n",
+        "FROM progress p JOIN updates u USING (update_id)\n",
+        "GROUP BY ALL\n",
+        "ORDER BY u.update_start\n"
+      ]
+    },
+    {
+      "name": "ds_updates",
+      "displayName": "Updates",
+      "queryLines": [
+        "SELECT origin.update_id AS update_id,\n",
+        "       min(timestamp) AS started_at,\n",
+        "       max_by(details:update_progress.state::string, timestamp) AS final_state,\n",
+        "       round((unix_timestamp(max(timestamp)) - unix_timestamp(min(timestamp))) / 60.0, 1) AS duration_minutes\n",
+        "FROM ops.pipeline_event_log\n",
+        "WHERE event_type = 'update_progress'\n",
+        "GROUP BY 1\n",
+        "ORDER BY started_at DESC\n"
+      ]
+    },
+    {
+      "name": "ds_dq_latest",
+      "displayName": "Dq Latest",
+      "queryLines": [
+        "SELECT check_id, dimension, description, measured, comparison, threshold,\n",
+        "       CASE WHEN passed THEN 'PASS' ELSE 'FAIL' END AS result, checked_at, run_id\n",
+        "FROM ops.dq_results\n",
+        "WHERE checked_at = (SELECT max(checked_at) FROM ops.dq_results)\n",
+        "ORDER BY CAST(substr(check_id, 2) AS INT)\n"
+      ]
+    },
+    {
+      "name": "ds_dq_history",
+      "displayName": "Dq History",
+      "queryLines": [
+        "SELECT checked_at, count_if(NOT passed) AS failed_checks, count(*) AS checks\n",
+        "FROM ops.dq_results\n",
+        "GROUP BY 1\n",
+        "ORDER BY 1\n"
+      ]
+    }
+  ],
+  "pages": [
+    {
+      "name": "pipeline_health",
+      "displayName": "Pipeline health",
+      "pageType": "PAGE_TYPE_CANVAS",
+      "layoutVersion": "GRID_V1",
+      "layout": [
+        {
+          "widget": {
+            "name": "header",
+            "multilineTextboxSpec": {
+              "lines": [
+                "## Orders CDC: pipeline health\n",
+                "\n",
+                "Freshness, data quality and pipeline runs for the orders_cdc_etl pipeline and the orders_cdc_daily job. What to do when something is red: docs/runbook.md."
+              ]
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 0,
+            "width": 12,
+            "height": 2
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-hours-since-data",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_kpis",
+                  "fields": [
+                    {
+                      "name": "hours_since_last_data",
+                      "expression": "`hours_since_last_data`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "hours_since_last_data",
+                  "displayName": "Hours since new data",
+                  "format": {
+                    "type": "number-plain",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    },
+                    "formatTemplate": "{{@formatted}} h"
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Hours since new data",
+                "description": "Alert above 24 h (DQ check T10)",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-dq-failed",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_kpis",
+                  "fields": [
+                    {
+                      "name": "dq_checks_failed_last_run",
+                      "expression": "`dq_checks_failed_last_run`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "dq_checks_failed_last_run",
+                  "displayName": "DQ checks failed"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "DQ checks failed",
+                "description": "In the latest dq_checks run (T1-T11)",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 3,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-quarantine-rate",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_kpis",
+                  "fields": [
+                    {
+                      "name": "quarantine_rate_latest_day",
+                      "expression": "`quarantine_rate_latest_day`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "quarantine_rate_latest_day",
+                  "displayName": "Quarantine rate, latest day",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 2
+                    }
+                  }
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Quarantine rate, latest day",
+                "description": "Alert at 5% or more (T11)",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "kpi-failed-updates",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_kpis",
+                  "fields": [
+                    {
+                      "name": "failed_updates_7d",
+                      "expression": "`failed_updates_7d`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "counter",
+              "encodings": {
+                "value": {
+                  "fieldName": "failed_updates_7d",
+                  "displayName": "Failed pipeline updates"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Failed pipeline updates",
+                "description": "Last 7 days",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 9,
+            "y": 2,
+            "width": 3,
+            "height": 3
+          }
+        },
+        {
+          "widget": {
+            "name": "quarantine-rate-trend",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_quarantine_daily",
+                  "fields": [
+                    {
+                      "name": "arrival_date",
+                      "expression": "`arrival_date`"
+                    },
+                    {
+                      "name": "quarantine_rate",
+                      "expression": "`quarantine_rate`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "line",
+              "encodings": {
+                "x": {
+                  "fieldName": "arrival_date",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Arrival day (simulated)"
+                },
+                "y": {
+                  "fieldName": "quarantine_rate",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Quarantine rate",
+                  "format": {
+                    "type": "number-percent",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                }
+              },
+              "annotations": [
+                {
+                  "type": "horizontal-line",
+                  "encodings": {
+                    "y": {
+                      "dataValue": "0.05",
+                      "dataType": "DOUBLE"
+                    },
+                    "label": {
+                      "value": "Alert threshold 5%"
+                    },
+                    "color": {
+                      "value": "#FF7E5C"
+                    }
+                  }
+                }
+              ],
+              "frame": {
+                "showTitle": true,
+                "title": "Quarantine rate per arrival day",
+                "description": "Quarantined rows / ingested rows, all six source tables",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 5,
+            "width": 6,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "quarantine-reasons",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_quarantine_reasons",
+                  "fields": [
+                    {
+                      "name": "arrival_date",
+                      "expression": "`arrival_date`"
+                    },
+                    {
+                      "name": "sum(quarantined_rows)",
+                      "expression": "SUM(`quarantined_rows`)"
+                    },
+                    {
+                      "name": "table_reason",
+                      "expression": "`table_reason`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "arrival_date",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Arrival day (simulated)"
+                },
+                "y": {
+                  "fieldName": "sum(quarantined_rows)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Quarantined rows"
+                },
+                "color": {
+                  "fieldName": "table_reason",
+                  "scale": {
+                    "type": "categorical"
+                  },
+                  "displayName": "Table: rule"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Quarantined rows by rule",
+                "description": "Which data-quality rule sent rows to silver_quarantine",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 5,
+            "width": 6,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "rows-per-update",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_flow_rows",
+                  "fields": [
+                    {
+                      "name": "update_start",
+                      "expression": "`update_start`"
+                    },
+                    {
+                      "name": "sum(output_rows)",
+                      "expression": "SUM(`output_rows`)"
+                    },
+                    {
+                      "name": "layer",
+                      "expression": "`layer`"
+                    }
+                  ],
+                  "disaggregated": false
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "update_start",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Pipeline update"
+                },
+                "y": {
+                  "fieldName": "sum(output_rows)",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Rows written",
+                  "format": {
+                    "type": "number",
+                    "abbreviation": "compact",
+                    "decimalPlaces": {
+                      "type": "max",
+                      "places": 1
+                    }
+                  }
+                },
+                "color": {
+                  "fieldName": "layer",
+                  "scale": {
+                    "type": "categorical",
+                    "sort": {
+                      "by": "custom-order",
+                      "orderedValues": [
+                        "bronze",
+                        "silver",
+                        "gold",
+                        "quarantine"
+                      ]
+                    }
+                  },
+                  "displayName": "Layer"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Rows written per pipeline update",
+                "description": "From the pipeline event log (flow_progress metrics)",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 10,
+            "width": 6,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "update-durations",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_updates",
+                  "fields": [
+                    {
+                      "name": "started_at",
+                      "expression": "`started_at`"
+                    },
+                    {
+                      "name": "duration_minutes",
+                      "expression": "`duration_minutes`"
+                    },
+                    {
+                      "name": "final_state",
+                      "expression": "`final_state`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "started_at",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Started"
+                },
+                "y": {
+                  "fieldName": "duration_minutes",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Duration (min)"
+                },
+                "color": {
+                  "fieldName": "final_state",
+                  "scale": {
+                    "type": "categorical",
+                    "mappings": [
+                      {
+                        "value": "COMPLETED",
+                        "color": "#2E9E8F"
+                      },
+                      {
+                        "value": "FAILED",
+                        "color": "#FF7E5C"
+                      },
+                      {
+                        "value": "CANCELED",
+                        "color": "#9AA5B1"
+                      }
+                    ]
+                  },
+                  "displayName": "Final state"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Pipeline updates",
+                "description": "CANCELED followed by a new update = automatic SCHEMA_CHANGE restart (normal)",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 6,
+            "y": 10,
+            "width": 6,
+            "height": 5
+          }
+        },
+        {
+          "widget": {
+            "name": "dq-latest",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_dq_latest",
+                  "fields": [
+                    {
+                      "name": "check_id",
+                      "expression": "`check_id`"
+                    },
+                    {
+                      "name": "result",
+                      "expression": "`result`"
+                    },
+                    {
+                      "name": "description",
+                      "expression": "`description`"
+                    },
+                    {
+                      "name": "measured",
+                      "expression": "`measured`"
+                    },
+                    {
+                      "name": "comparison",
+                      "expression": "`comparison`"
+                    },
+                    {
+                      "name": "threshold",
+                      "expression": "`threshold`"
+                    },
+                    {
+                      "name": "checked_at",
+                      "expression": "`checked_at`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "check_id",
+                    "displayName": "Check"
+                  },
+                  {
+                    "fieldName": "result",
+                    "displayName": "Result",
+                    "style": {
+                      "type": "basic",
+                      "rules": [
+                        {
+                          "condition": {
+                            "operand": {
+                              "type": "data-value",
+                              "value": "FAIL"
+                            },
+                            "operator": "=="
+                          },
+                          "backgroundColor": {
+                            "themeColorType": "visualizationColors",
+                            "position": 5
+                          }
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    "fieldName": "description",
+                    "displayName": "What it measures"
+                  },
+                  {
+                    "fieldName": "measured",
+                    "displayName": "Measured"
+                  },
+                  {
+                    "fieldName": "comparison",
+                    "displayName": "Rule"
+                  },
+                  {
+                    "fieldName": "threshold",
+                    "displayName": "Threshold"
+                  },
+                  {
+                    "fieldName": "checked_at",
+                    "displayName": "Checked at"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Latest data-quality checks",
+                "description": "ops.dq_results, latest run of src/dq/dq_checks.py",
+                "showDescription": true
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 15,
+            "width": 8,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "dq-history",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_dq_history",
+                  "fields": [
+                    {
+                      "name": "checked_at",
+                      "expression": "`checked_at`"
+                    },
+                    {
+                      "name": "failed_checks",
+                      "expression": "`failed_checks`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 3,
+              "widgetType": "bar",
+              "encodings": {
+                "x": {
+                  "fieldName": "checked_at",
+                  "scale": {
+                    "type": "temporal"
+                  },
+                  "displayName": "Run"
+                },
+                "y": {
+                  "fieldName": "failed_checks",
+                  "scale": {
+                    "type": "quantitative"
+                  },
+                  "displayName": "Failed checks"
+                }
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Failed DQ checks per run"
+              }
+            }
+          },
+          "position": {
+            "x": 8,
+            "y": 15,
+            "width": 4,
+            "height": 6
+          }
+        },
+        {
+          "widget": {
+            "name": "updates-table",
+            "queries": [
+              {
+                "name": "main_query",
+                "query": {
+                  "datasetName": "ds_updates",
+                  "fields": [
+                    {
+                      "name": "started_at",
+                      "expression": "`started_at`"
+                    },
+                    {
+                      "name": "final_state",
+                      "expression": "`final_state`"
+                    },
+                    {
+                      "name": "duration_minutes",
+                      "expression": "`duration_minutes`"
+                    },
+                    {
+                      "name": "update_id",
+                      "expression": "`update_id`"
+                    }
+                  ],
+                  "disaggregated": true
+                }
+              }
+            ],
+            "spec": {
+              "version": 2,
+              "widgetType": "table",
+              "encodings": {
+                "columns": [
+                  {
+                    "fieldName": "started_at",
+                    "displayName": "Started"
+                  },
+                  {
+                    "fieldName": "final_state",
+                    "displayName": "Final state"
+                  },
+                  {
+                    "fieldName": "duration_minutes",
+                    "displayName": "Minutes"
+                  },
+                  {
+                    "fieldName": "update_id",
+                    "displayName": "Update id"
+                  }
+                ]
+              },
+              "frame": {
+                "showTitle": true,
+                "title": "Recent pipeline updates"
+              }
+            }
+          },
+          "position": {
+            "x": 0,
+            "y": 21,
+            "width": 12,
+            "height": 5
+          }
+        }
+      ]
+    }
+  ],
+  "uiSettings": {
+    "theme": {
+      "canvasBackgroundColor": {
+        "light": "#F7F8FA",
+        "dark": "#1F272D"
+      },
+      "widgetBackgroundColor": {
+        "light": "#FFFFFF",
+        "dark": "#11171C"
+      },
+      "widgetBorderColor": {
+        "light": "#FFFFFF",
+        "dark": "#11171C"
+      },
+      "fontColor": {
+        "light": "#11171C",
+        "dark": "#E8ECF0"
+      },
+      "selectionColor": {
+        "light": "#2272B4",
+        "dark": "#8ACAFF"
+      },
+      "visualizationColors": [
+        "#0072B2",
+        "#E69F00",
+        "#2E9E8F",
+        "#CC79A7",
+        "#56B4E9",
+        "#D55E00",
+        "#9AA5B1"
+      ],
+      "widgetHeaderAlignment": "LEFT"
+    }
+  }
+}

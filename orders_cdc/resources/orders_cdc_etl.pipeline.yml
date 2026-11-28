@@ -1,0 +1,34 @@
+# The main pipeline for orders_cdc
+
+resources:
+  pipelines:
+    orders_cdc_etl:
+      name: orders_cdc_etl
+      catalog: ${var.catalog}
+      schema: ${var.schema}
+      serverless: true
+      root_path: "../src/orders_cdc_etl"
+
+      # Read in pipeline code with spark.conf.get("<key>")
+      configuration:
+        catalog: ${var.catalog}
+        silver_schema: ${var.silver_schema}
+        gold_schema: ${var.gold_schema}
+        landing_path: ${var.landing_path}
+
+      # Publish the event log as a table: rows processed, expectation results, update status.
+      # Read by the pipeline-health dashboard and the runbook queries.
+      event_log:
+        catalog: ${var.catalog}
+        schema: ${var.ops_schema}
+        name: pipeline_event_log
+
+      libraries:
+        - glob:
+            include: ../src/orders_cdc_etl/transformations/**
+
+      environment:
+        dependencies:
+          # We include every dependency defined by pyproject.toml by defining an editable environment
+          # that points to the folder where pyproject.toml is deployed.
+          - --editable ${workspace.file_path}

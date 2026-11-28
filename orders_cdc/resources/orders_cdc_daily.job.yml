@@ -1,0 +1,112 @@
+# The daily run: simulate one more day of source changes, refresh bronze -> silver -> gold,
+# then run the table-level data-quality checks. See docs/runbook.md for what to do when it fails.
+
+resources:
+  jobs:
+    orders_cdc_daily:
+      name: orders_cdc_daily
+      description: Generate one simulated day of CDC events, refresh the medallion pipeline, run DQ checks.
+
+      # The generator keeps its state in the landing Volume: two runs at once would write the same batch.
+      max_concurrent_runs: 1
+      timeout_seconds: 3600
+      performance_target: STANDARD
+
+      # Daily at 06:00 Bangkok time. Paused by default (Free Edition compute quota; dev mode also pauses it).
+      schedule:
+        quartz_cron_expression: "0 0 6 * * ?"
+        timezone_id: Asia/Bangkok
+        pause_status: PAUSED
+
+      # Filled in at deploy time with the deploying user's email, so no address is stored in the repo.
+      email_notifications:
+        on_failure:
+          - ${workspace.current_user.userName}
+        no_alert_for_skipped_runs: true
+
+      parameters:
+        - name: seed
+          default: "42"
+        - name: rate
+          default: "300"
+        - name: initial_days
+          default: "60"
+        - name: days
+          default: "1"
+        - name: duplicate_pct
+          default: "2"
+        - name: late_pct
+          default: "3"
+        - name: malformed_pct
+          default: "0.5"
+        - name: inject_drift
+          default: "false"
+
+      tasks:
+        - task_key: generate
+          description: Write the next simulated day(s) of change events into the landing Volume.
+          max_retries: 2
+          min_retry_interval_millis: 120000
+          environment_key: generator
+          spark_python_task:
+            python_file: ../src/generator/generate.py
+            parameters:
+              - --output
+              - ${var.landing_path}
+              - --seed
+              - "{{job.parameters.seed}}"
+              - --rate
+              - "{{job.parameters.rate}}"
+              - --initial-days
+              - "{{job.parameters.initial_days}}"
+              - --days
+              - "{{job.parameters.days}}"
+              - --duplicate-pct
+              - "{{job.parameters.duplicate_pct}}"
+              - --late-pct
+              - "{{job.parameters.late_pct}}"
+              - --malformed-pct
+              - "{{job.parameters.malformed_pct}}"
+              - --inject-drift
+              - "{{job.parameters.inject_drift}}"
+
+        - task_key: refresh_pipeline
+          description: Incremental update of bronze, silver and gold.
+          depends_on:
+            - task_key: generate
+          max_retries: 2
+          min_retry_interval_millis: 120000
+          pipeline_task:
+            pipeline_id: ${resources.pipelines.orders_cdc_etl.id}
+
+        - task_key: dq_checks
+          description: Table-level checks T1-T11 from docs/dq-spec.md. Fails the run (and alerts) on any failure.
+          depends_on:
+            - task_key: refresh_pipeline
+          # No retries: a failed data check fails the same way again. Must be explicit: without it,
+          # serverless retries a failed task automatically (seen in the Phase 6 failure drill).
+          max_retries: 0
+          environment_key: default
+          spark_python_task:
+            python_file: ../src/dq/dq_checks.py
+            parameters:
+              - --catalog
+              - ${var.catalog}
+              - --silver-schema
+              - ${var.silver_schema}
+              - --gold-schema
+              - ${var.gold_schema}
+              - --ops-schema
+              - ${var.ops_schema}
+              - --run-id
+              - "{{job.run_id}}"
+
+      environments:
+        - environment_key: generator
+          spec:
+            environment_version: "5"
+            dependencies:
+              - faker==40.63.0
+        - environment_key: default
+          spec:
+            environment_version: "5"
