@@ -16,6 +16,8 @@ from pyspark.sql import functions as F
 CATALOG = spark.conf.get("catalog")  # noqa: F821 (spark is provided by the pipeline)
 SILVER = f"{CATALOG}.{spark.conf.get('silver_schema')}"  # noqa: F821
 GOLD = f"{CATALOG}.{spark.conf.get('gold_schema')}"  # noqa: F821
+# Column-mask functions, created by src/governance/setup_governance.py before the first run.
+MASKS = f"{CATALOG}.ops"
 
 END_OF_TIME = "TIMESTAMP'9999-12-31 00:00:00'"
 TERMINAL_STATUSES = "('delivered', 'cancelled')"
@@ -26,9 +28,14 @@ def escape(text: str) -> str:
     return text.replace("\\", "\\\\").replace("'", "\\'")
 
 
-def gold_view(name: str, comment: str, columns: list[tuple[str, str, str]], sql: str) -> None:
-    """Materialized view with a declared, commented schema. The query result is cast to that schema."""
-    schema = ", ".join(f"{c} {t} COMMENT '{escape(d)}'" for c, t, d in columns)
+def gold_view(name: str, comment: str, columns: list[tuple], sql: str) -> None:
+    """Materialized view with a declared, commented schema. The query result is cast to that schema.
+
+    columns: (name, type, comment) or (name, type, comment, mask_function).
+    """
+    schema = ", ".join(
+        f"{col[0]} {col[1]} COMMENT '{escape(col[2])}'" + (f" MASK {col[3]}" if len(col) > 3 else "") for col in columns
+    )
 
     @dp.materialized_view(
         name=f"{GOLD}.{name}",
@@ -38,7 +45,7 @@ def gold_view(name: str, comment: str, columns: list[tuple[str, str, str]], sql:
     )
     def view():
         df = spark.sql(sql)  # noqa: F821
-        return df.select(*[F.col(c).cast(t).alias(c) for c, t, _ in columns])
+        return df.select(*[F.col(col[0]).cast(col[1]).alias(col[0]) for col in columns])
 
 
 def pit_join(alias: str, customer_id: str, ts: str) -> str:
@@ -63,8 +70,8 @@ gold_view(
         ("customer_key", "BIGINT", "Surrogate key: xxhash64(customer_id, valid_from). -1 = unknown customer."),
         ("customer_id", "BIGINT", "Natural (durable) key from the source. Group by this for per-customer history."),
         ("name", "STRING", "Customer name (SCD1, current value)."),
-        ("email", "STRING", "Email address (SCD1, PII, masked for non-privileged users)."),
-        ("phone", "STRING", "Phone number (SCD1, PII, masked for non-privileged users)."),
+        ("email", "STRING", "Email address (SCD1, PII). Masked unless you are in pii_readers.", f"{MASKS}.mask_email"),
+        ("phone", "STRING", "Phone number (SCD1, PII). Masked unless you are in pii_readers.", f"{MASKS}.mask_phone"),
         ("city", "STRING", "City (SCD2)."),
         ("country", "STRING", "ISO 3166-1 alpha-2 country code (SCD2)."),
         ("loyalty_tier", "STRING", "Loyalty tier (SCD2). 'unknown' before the source added the column."),

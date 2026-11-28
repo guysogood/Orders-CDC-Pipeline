@@ -26,6 +26,13 @@ variables:
   landing_path:
     description: Volume path where the generator writes change-event files
     default: /Volumes/${var.catalog}/raw/landing
+  ops_schema:
+    description: Schema for operational data (pipeline event log, data-quality results)
+    default: ops
+  warehouse_id:
+    description: SQL warehouse for dashboards
+    lookup:
+      warehouse: Serverless Starter Warehouse
 
 targets:
   dev:
