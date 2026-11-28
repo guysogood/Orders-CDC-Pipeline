@@ -16,6 +16,13 @@ resources:
         gold_schema: ${var.gold_schema}
         landing_path: ${var.landing_path}
 
+      # Publish the event log as a table: rows processed, expectation results, update status.
+      # Read by the pipeline-health dashboard and the runbook queries.
+      event_log:
+        catalog: ${var.catalog}
+        schema: ${var.ops_schema}
+        name: pipeline_event_log
+
       libraries:
         - glob:
             include: ../src/orders_cdc_etl/transformations/**
