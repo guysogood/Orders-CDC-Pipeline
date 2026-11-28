@@ -36,11 +36,9 @@ erDiagram
         bigint product_id "natural key"
         string name "SCD1"
         string brand
-        string category "SCD2, flattened"
-        string parent_category "SCD2, flattened"
-        timestamp valid_from
-        timestamp valid_to
-        boolean is_current
+        string category "SCD1, flattened"
+        string parent_category "SCD1, flattened"
+        boolean is_active
     }
     dim_date {
         int date_key PK "yyyymmdd"
@@ -110,26 +108,9 @@ erDiagram
 | Dimension | SCD1 (overwrite) | SCD2 (new version) | Unknown member (key −1) |
 |---|---|---|---|
 | dim_customer | name, email, phone | city, country, loyalty_tier ([ADR-001](adr/001-scd2-customer-location-and-tier.md)) | ✅ |
-| dim_product | name, brand, is_active | category, parent_category | ✅ |
+| dim_product | name, brand, is_active, category, parent_category | — (see note below) | ✅ |
 | dim_date | static | — | ✅ (`date_key = -1`, for missing dates only, not for "not reached yet") |
 | dim_payment_method | method_group | — | ✅ |
 | dim_order_status | static | — | — (every status is known) |
 
-## Patterns used (interview vocabulary)
-
-| Pattern | Where |
-|---|---|
-| Conformed dimension | `dim_customer` and `dim_date` are shared by several facts |
-| Role-playing dimension | `dim_date` ×5 in `fact_order_lifecycle` |
-| Degenerate dimension | `order_id`, `order_item_id` and `payment_id` sit in the facts with no dimension table |
-| Snowflake avoided | Category hierarchy flattened into `dim_product` (`category`, `parent_category`) |
-| Point-in-time key | Facts store the SCD2 surrogate key that was valid at the event time |
-| Durable key | `customer_id` lets you analyse "all versions of this customer" |
-| Unknown member | Key −1 row in each dimension ([ADR-004](adr/004-unknown-vs-inferred-member.md)) |
-
-## Physical design (first pass; revisit in Phase 5)
-
-- **Gold as materialized views** in the same pipeline. A refresh recomputes them, so late-arriving changes in silver flow through without hand-written MERGE logic. Trade-off: recomputing costs more than incremental appends at large scale (fine at this volume).
-- **No partitioning.** At tens of thousands of rows, partitions would create many tiny files. If a fact grows, use **liquid clustering** on `order_date_key` (and `customer_key`).
-- **Informational PK/FK constraints** declared in Unity Catalog for documentation and BI tools. They are not enforced, so the DQ checks in [dq-spec.md](dq-spec.md) do the real enforcement.
-- **Column comments** on every gold column, and **tags**: `pii` on email and phone, `domain=sales`.
+**Note on dim_product :** the original plan had SCD2 on category. Silver keeps no product history, so `dim_product` is **SCD1**: category questions use each product's *current* category.
